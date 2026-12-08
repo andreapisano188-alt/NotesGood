@@ -894,7 +894,7 @@ fun shapeResult(k: ShapeKind, a: Offset, b: Offset): List<ShapeStroke> {
 
 fun buildShape(kind: ShapeKind, a: Offset, b: Offset): List<ShapeStroke> {
     val out = mutableListOf<ShapeStroke>()
-    fun add(vararg p: Offset) { out.add(ShapeStroke(p.toList())) }
+    fun add(p0: Offset, p1: Offset) { out.add(ShapeStroke(listOf(p0, p1))) }
     fun addL(p: List<Offset>) { out.add(ShapeStroke(p)) }
     fun light(p: List<Offset>) { out.add(ShapeStroke(p, 0.4f, true)) }
 
