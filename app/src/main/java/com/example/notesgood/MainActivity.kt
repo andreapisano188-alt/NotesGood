@@ -4,6 +4,27 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.isSpecified
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Constraints
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -54,7 +75,7 @@ const val PW = 1000f   // larghezza logica pagina
 const val PH = 1414f   // altezza logica pagina (A4)
 
 enum class Tool(val label: String) {
-    PEN("Penna"), FOUNTAIN("Stilo"), MARKER("Pennarello"), PENCIL("Matita"), HIGHLIGHTER("Evid."), ERASER("Gomma")
+    PEN("Penna"), FOUNTAIN("Stilo"), MARKER("Pennarello"), PENCIL("Matita"), HIGHLIGHTER("Evid."), ERASER("Gomma"), SHAPE("Forme")
 }
 enum class Paper(val label: String) {
     BLANK("Bianco"), LINES("Righe"), GRID("Quadretti"), DOTS("Puntinato"),
@@ -339,6 +360,12 @@ fun Editor(store: Store, nb: Notebook, onBack: () -> Unit) {
     var width by remember { mutableStateOf(4f) }
     var finger by remember { mutableStateOf(false) }
     var last by remember { mutableStateOf(0) }
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var contentH by remember { mutableStateOf(0f) }
+    var shape by remember { mutableStateOf(ShapeKind.AXES) }
+    var showShapes by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
     val cs = MaterialTheme.colorScheme
     val ctx = LocalContext.current
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
@@ -358,25 +385,94 @@ fun Editor(store: Store, nb: Notebook, onBack: () -> Unit) {
             )
             Pill("↶", false, 14) { nb.pages.getOrNull(last)?.undo(); store.save() }
             Pill("+ Pag.", false, 14) { nb.pages.add(PageData()); store.save() }
+            if (scale > 1.01f) Pill("${(scale * 100).roundToInt()}%", true, 14) { scale = 1f; offset = Offset.Zero }
             Pill("PDF", true, 14) { exporter.launch("${nb.title}.pdf") }
         }
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            nb.pages.forEachIndexed { i, pg ->
-                Surface(
-                    modifier = Modifier.widthIn(max = 900.dp).fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp), shadowElevation = 4.dp, color = Color.White
-                ) {
-                    PageView(nb.paper, pg, tool, ink, width, finger,
-                        onEdit = { last = i }, save = { store.save() })
+        Box(
+            Modifier.weight(1f).fillMaxWidth().clipToBounds()
+                .onSizeChanged { scale = 1f; offset = Offset.Zero }
+                .pointerInput(Unit) {
+                    var flingJob: Job? = null
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        if (down.type == PointerType.Stylus || down.type == PointerType.Eraser) return@awaitEachGesture
+                        flingJob?.cancel()
+                        val vw = size.width.toFloat()
+                        val vh = size.height.toFloat()
+                        val slop = viewConfiguration.touchSlop
+                        val tracker = VelocityTracker()
+                        var pastSlop = false
+                        var accZoom = 1f
+                        var accPan = Offset.Zero
+                        do {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.any { it.isConsumed }) break
+                            val z = ev.calculateZoom()
+                            val pan = ev.calculatePan()
+                            val cen = ev.calculateCentroid(useCurrent = true)
+                            if (!pastSlop) {
+                                accZoom *= z
+                                accPan += pan
+                                val zoomMotion = abs(1f - accZoom) * ev.calculateCentroidSize(useCurrent = false)
+                                if (zoomMotion > slop || accPan.getDistance() > slop) pastSlop = true
+                            }
+                            if (pastSlop && cen.isSpecified) {
+                                val ns = (scale * z).coerceIn(1f, 5f)
+                                val ratio = ns / scale
+                                offset = clampOffset(cen + (offset - cen) * ratio + pan, ns, vw, vh, contentH)
+                                scale = ns
+                                tracker.addPosition(ev.changes[0].uptimeMillis, cen)
+                                ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                            }
+                        } while (ev.changes.any { it.pressed })
+                        if (pastSlop) {
+                            val v = tracker.calculateVelocity()
+                            flingJob = coroutineScope.launch {
+                                Animatable(offset, Offset.VectorConverter)
+                                    .animateDecay(Offset(v.x, v.y), exponentialDecay<Offset>()) {
+                                        offset = clampOffset(value, scale, vw, vh, contentH)
+                                    }
+                            }
+                        }
+                    }
                 }
-                Text("${i + 1} / ${nb.pages.size}", fontSize = 12.sp, color = cs.onSurfaceVariant)
-                Spacer(Modifier.height(8.dp))
+        ) {
+            Column(
+                Modifier
+                    .layout { m, c ->
+                        val p = m.measure(Constraints(c.maxWidth, c.maxWidth, 0, Constraints.Infinity))
+                        layout(c.maxWidth, c.maxHeight) {
+                            p.placeWithLayer(0, 0) {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offset.x
+                                translationY = offset.y
+                                transformOrigin = TransformOrigin(0f, 0f)
+                            }
+                        }
+                    }
+                    .onSizeChanged { contentH = it.height.toFloat() }
+                    .padding(start = 12.dp, end = 12.dp, bottom = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                nb.pages.forEachIndexed { i, pg ->
+                    Surface(
+                        modifier = Modifier.widthIn(max = 900.dp).fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp), shadowElevation = 4.dp, color = Color.White
+                    ) {
+                        PageView(nb.paper, pg, tool, ink, width, finger, shape,
+                            onEdit = { last = i }, save = { store.save() })
+                    }
+                    Text("${i + 1} / ${nb.pages.size}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                    Spacer(Modifier.height(8.dp))
+                }
             }
         }
+        if (showShapes) ShapePickerDialog(
+            onPick = { shape = it; tool = Tool.SHAPE; showShapes = false },
+            onDismiss = { showShapes = false }
+        )
         Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
             Surface(
                 modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
@@ -387,7 +483,10 @@ fun Editor(store: Store, nb: Notebook, onBack: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Tool.values().forEach { t -> Pill(t.label, tool == t) { tool = t } }
+                    Tool.values().forEach { t ->
+                        if (t == Tool.SHAPE) Pill(if (tool == t) shape.label else t.label, tool == t) { showShapes = true }
+                        else Pill(t.label, tool == t) { tool = t }
+                    }
                     INKS.forEach { c -> ColorDot(c, ink == c) { ink = c; if (tool == Tool.ERASER) tool = Tool.PEN } }
                     Slider(width, { width = it }, valueRange = 1f..20f, modifier = Modifier.width(130.dp))
                     Text("Dito", fontSize = 14.sp, color = cs.onSurfaceVariant)
@@ -452,6 +551,7 @@ fun effWidth(t: Tool, w: Float): Float = when (t) {
     Tool.PENCIL -> w * 0.8f
     Tool.HIGHLIGHTER -> w * 4f
     Tool.ERASER -> w
+    Tool.SHAPE -> w
 }
 
 fun toolOf(k: Int): Tool = Tool.values()[k.coerceIn(0, Tool.values().size - 1)]
@@ -466,38 +566,55 @@ fun taper(i: Int, n: Int): Float = (0.35f + 0.65f * minOf(i, n - 1 - i) / 10f).c
 
 @Composable
 fun PageView(
-    paper: Paper, page: PageData, tool: Tool, ink: Color, width: Float, finger: Boolean,
+    paper: Paper, page: PageData, tool: Tool, ink: Color, width: Float, finger: Boolean, shape: ShapeKind,
     onEdit: () -> Unit, save: () -> Unit
 ) {
     var live by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var eraserPos by remember { mutableStateOf<Offset?>(null) }
+    var preview by remember { mutableStateOf<List<ShapeStroke>>(emptyList()) }
     val w = effWidth(tool, width)
     val er = 10f + width * 2f
     Canvas(
         Modifier.widthIn(max = 900.dp).fillMaxWidth().aspectRatio(PW / PH).background(Color.White)
-            .pointerInput(tool, ink, width, finger) {
+            .pointerInput(tool, ink, width, finger, shape) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     if (down.type == PointerType.Touch && !finger) return@awaitEachGesture
                     val k = PW / size.width
-                    var prev = down.position * k
+                    val start = down.position * k
+                    var prev = start
                     val pts = mutableListOf(prev)
                     page.snapshot(); onEdit()
-                    if (tool == Tool.ERASER) { erase(page, prev, prev, er); eraserPos = prev }
-                    else live = resample(pts)
+                    when (tool) {
+                        Tool.ERASER -> { erase(page, prev, prev, er); eraserPos = prev }
+                        Tool.SHAPE -> preview = shapeResult(shape, start, prev)
+                        else -> live = resample(pts)
+                    }
                     down.consume()
+                    var cancelled = false
                     while (true) {
                         val ev = awaitPointerEvent()
+                        if (down.type == PointerType.Touch && ev.changes.count { it.pressed } > 1) { cancelled = true; break }
                         val c = ev.changes.firstOrNull { it.id == down.id } ?: break
                         if (!c.pressed) break
                         val p = c.position * k
-                        if (tool == Tool.ERASER) { erase(page, prev, p, er); eraserPos = p }
-                        else { pts.add(p); live = resample(pts) }
+                        when (tool) {
+                            Tool.ERASER -> { erase(page, prev, p, er); eraserPos = p }
+                            Tool.SHAPE -> preview = shapeResult(shape, start, p)
+                            else -> { pts.add(p); live = resample(pts) }
+                        }
                         prev = p
                         c.consume()
                     }
-                    if (tool != Tool.ERASER) page.strokes.add(Tratto(resample(pts), ink.toArgb(), w, tool.ordinal))
-                    live = emptyList(); eraserPos = null
+                    if (cancelled) { page.undo(); live = emptyList(); preview = emptyList(); eraserPos = null; return@awaitEachGesture }
+                    if (tool == Tool.SHAPE) {
+                        shapeResult(shape, start, prev).forEach { ss ->
+                            page.strokes.add(Tratto(ss.pts, ink.toArgb(), w * ss.wMul, if (ss.light) Tool.PENCIL.ordinal else Tool.PEN.ordinal))
+                        }
+                    } else if (tool != Tool.ERASER) {
+                        page.strokes.add(Tratto(resample(pts), ink.toArgb(), w, tool.ordinal))
+                    }
+                    live = emptyList(); preview = emptyList(); eraserPos = null
                     save()
                 }
             }
@@ -506,6 +623,9 @@ fun PageView(
         drawPaper(paper, s)
         page.strokes.forEach { drawTratto(it, s) }
         if (live.isNotEmpty()) drawTratto(Tratto(live, ink.toArgb(), w, tool.ordinal), s)
+        preview.forEach {
+            drawTratto(Tratto(it.pts, ink.toArgb(), w * it.wMul, if (it.light) Tool.PENCIL.ordinal else Tool.PEN.ordinal), s)
+        }
         eraserPos?.let { drawCircle(Color.Gray, er * s, it * s, style = Stroke(width = 2f)) }
     }
 }
@@ -616,8 +736,11 @@ fun exportPdf(nb: Notebook, out: OutputStream) {
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
+    val coverPage = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+    drawCover(coverPage.canvas, nb)
+    doc.finishPage(coverPage)
     nb.pages.forEachIndexed { i, pg ->
-        val page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, i + 1).create())
+        val page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, i + 2).create())
         val c = page.canvas
         paint.style = Paint.Style.STROKE
         paint.strokeCap = Paint.Cap.ROUND
@@ -658,4 +781,377 @@ fun exportPdf(nb: Notebook, out: OutputStream) {
         doc.finishPage(page)
     }
     doc.writeTo(out); doc.close()
+}
+
+fun clampOffset(o: Offset, s: Float, vw: Float, vh: Float, ch: Float): Offset {
+    val minX = vw * (1f - s)
+    val minY = minOf(0f, vh - ch * s)
+    return Offset(o.x.coerceIn(minX, 0f), o.y.coerceIn(minY, 0f))
+}
+
+// Copertina del quaderno (prima pagina del PDF)
+fun drawCover(c: android.graphics.Canvas, nb: Notebook) {
+    val base = nb.cover
+    val dark = Color(base).darken(0.6f).toArgb()
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.shader = android.graphics.LinearGradient(0f, 0f, 595f, 842f, base, dark, android.graphics.Shader.TileMode.CLAMP)
+    c.drawRect(0f, 0f, 595f, 842f, p)
+    p.shader = null
+    p.style = Paint.Style.FILL
+    p.color = 0x26000000
+    c.drawRect(0f, 0f, 40f, 842f, p)
+    val tp = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG)
+    tp.color = android.graphics.Color.WHITE
+    tp.isFakeBoldText = true
+    tp.textSize = 44f
+    val layout = android.text.StaticLayout.Builder.obtain(nb.title, 0, nb.title.length, tp, 450).build()
+    c.save()
+    c.translate(80f, 842f - 80f - layout.height)
+    layout.draw(c)
+    c.restore()
+    tp.isFakeBoldText = false
+    tp.textSize = 16f
+    tp.alpha = 200
+    c.drawText(if (nb.pages.size == 1) "1 pagina" else "${nb.pages.size} pagine", 80f, 90f, tp)
+}
+
+// ---------- Forme: geometria, assi cartesiani, elettronica ----------
+enum class ShapeKind(val label: String, val group: String) {
+    LINE("Linea", "Geometria"), ARROW("Freccia", "Geometria"), DARROW("Freccia doppia", "Geometria"),
+    RECT("Rettangolo", "Geometria"), ELLIPSE("Ellisse", "Geometria"), TRIANGLE("Triangolo", "Geometria"),
+    RIGHT_TRI("Triangolo rettangolo", "Geometria"), RHOMBUS("Rombo", "Geometria"),
+    HEX("Esagono", "Geometria"), STAR("Stella", "Geometria"),
+    AXES("Assi cartesiani", "Assi e grafici"), AXES_Q1("Assi 1° quadrante", "Assi e grafici"),
+    AXES_TICKS("Assi con tacche", "Assi e grafici"), AXES_GRID("Piano con griglia", "Assi e grafici"),
+    NUMLINE("Retta numerica", "Assi e grafici"),
+    RESISTOR("Resistore", "Elettronica"), CAPACITOR("Condensatore", "Elettronica"),
+    INDUCTOR("Induttore", "Elettronica"), DIODE("Diodo", "Elettronica"), LED("LED", "Elettronica"),
+    BATTERY("Batteria", "Elettronica"), ACSOURCE("Generatore AC", "Elettronica"),
+    SWITCH("Interruttore", "Elettronica"), LAMP("Lampadina", "Elettronica"), GROUND("Massa", "Elettronica"),
+    VOLTMETER("Voltmetro", "Elettronica"), AMMETER("Amperometro", "Elettronica"),
+    OPAMP("Op-amp", "Elettronica"), TRANSISTOR("Transistor NPN", "Elettronica"), NODE("Nodo", "Elettronica");
+
+    // true = la forma segue la direzione del trascinamento (da A a B)
+    val oriented: Boolean
+        get() = when (this) {
+            LINE, ARROW, DARROW, RESISTOR, CAPACITOR, INDUCTOR, DIODE, LED, BATTERY,
+            ACSOURCE, SWITCH, LAMP, GROUND, VOLTMETER, AMMETER -> true
+            else -> false
+        }
+}
+
+class ShapeStroke(val pts: List<Offset>, val wMul: Float = 1f, val light: Boolean = false)
+
+fun circlePts(c: Offset, rx: Float, ry: Float = rx, n: Int = 48): List<Offset> =
+    (0..n).map {
+        val t = (it * 2.0 * Math.PI / n).toFloat()
+        Offset(c.x + rx * cos(t), c.y + ry * sin(t))
+    }
+
+fun headPts(tip: Offset, u: Offset, size: Float): List<Offset> {
+    val n = Offset(-u.y, u.x)
+    return listOf(tip - u * size + n * (size * 0.5f), tip, tip - u * size - n * (size * 0.5f))
+}
+
+fun glyph(ch: Char, c: Offset, s: Float): List<List<Offset>> = when (ch) {
+    'V' -> listOf(listOf(c + Offset(-s, -s), c + Offset(0f, s), c + Offset(s, -s)))
+    'A' -> listOf(
+        listOf(c + Offset(-s, s), c + Offset(0f, -s), c + Offset(s, s)),
+        listOf(c + Offset(-s * 0.5f, s * 0.3f), c + Offset(s * 0.5f, s * 0.3f))
+    )
+    'x' -> listOf(
+        listOf(c + Offset(-s, -s), c + Offset(s, s)),
+        listOf(c + Offset(-s, s), c + Offset(s, -s))
+    )
+    'y' -> listOf(
+        listOf(c + Offset(-s, -s), c),
+        listOf(c + Offset(s, -s), c + Offset(-s * 0.6f, s * 1.8f))
+    )
+    else -> emptyList()
+}
+
+// Un tocco senza trascinare inserisce la forma a dimensione standard; le linee quasi
+// orizzontali o verticali vengono raddrizzate.
+fun placeShape(k: ShapeKind, a: Offset, b: Offset): Pair<Offset, Offset> {
+    if ((b - a).getDistance() < 12f) {
+        return if (k.oriented) a to Offset(a.x + 160f, a.y)
+        else Offset(a.x - 110f, a.y - 110f) to Offset(a.x + 110f, a.y + 110f)
+    }
+    if (k.oriented) {
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        if (kotlin.math.abs(dy) < kotlin.math.abs(dx) * 0.12f) return a to Offset(b.x, a.y)
+        if (kotlin.math.abs(dx) < kotlin.math.abs(dy) * 0.12f) return a to Offset(a.x, b.y)
+    }
+    return a to b
+}
+
+fun shapeResult(k: ShapeKind, a: Offset, b: Offset): List<ShapeStroke> {
+    val raw = if (k == ShapeKind.NODE) buildShape(k, a, a)
+    else { val (pa, pb) = placeShape(k, a, b); buildShape(k, pa, pb) }
+    return raw.map { ShapeStroke(resample(it.pts), it.wMul, it.light) }
+}
+
+fun buildShape(kind: ShapeKind, a: Offset, b: Offset): List<ShapeStroke> {
+    val out = mutableListOf<ShapeStroke>()
+    fun add(vararg p: Offset) { out.add(ShapeStroke(p.toList())) }
+    fun addL(p: List<Offset>) { out.add(ShapeStroke(p)) }
+    fun light(p: List<Offset>) { out.add(ShapeStroke(p, 0.4f, true)) }
+
+    if (kind == ShapeKind.NODE) { addL(circlePts(a, 4f, 4f, 12)); return out }
+
+    val pi = Math.PI.toFloat()
+    val L = (b - a).getDistance()
+
+    if (kind.oriented) {
+        if (L < 8f) return out
+        val u = (b - a) / L
+        val nv = Offset(-u.y, u.x)
+        fun pt(x: Float, y: Float) = a + u * x + nv * y
+        val bl = if (L < 60f) L * 0.6f else minOf(L * 0.5f, 110f)
+        val x0 = (L - bl) / 2f
+        val x1 = x0 + bl
+        val m = L / 2f
+        fun leads(p0: Float, p1: Float) {
+            if (p0 > 0.5f) add(a, pt(p0, 0f))
+            if (p1 < L - 0.5f) add(pt(p1, 0f), b)
+        }
+        when (kind) {
+            ShapeKind.LINE -> add(a, b)
+            ShapeKind.ARROW -> { add(a, b); addL(headPts(b, u, minOf(24f, L * 0.3f))) }
+            ShapeKind.DARROW -> {
+                add(a, b)
+                addL(headPts(b, u, minOf(24f, L * 0.3f)))
+                addL(headPts(a, u * -1f, minOf(24f, L * 0.3f)))
+            }
+            ShapeKind.RESISTOR -> {
+                leads(x0, x1)
+                val hh = bl * 0.18f
+                val zz = mutableListOf(pt(x0, 0f))
+                for (k in 0 until 6) {
+                    val x = x0 + bl * (k + 0.5f) / 6f
+                    zz.add(pt(x, if (k % 2 == 0) -hh else hh))
+                }
+                zz.add(pt(x1, 0f))
+                addL(zz)
+            }
+            ShapeKind.CAPACITOR -> {
+                val g = maxOf(6f, bl * 0.15f)
+                val ph = bl * 0.4f
+                val p1 = m - g / 2f
+                val p2 = m + g / 2f
+                leads(p1, p2)
+                add(pt(p1, -ph), pt(p1, ph))
+                add(pt(p2, -ph), pt(p2, ph))
+            }
+            ShapeKind.INDUCTOR -> {
+                leads(x0, x1)
+                val rr = bl / 8f
+                val pts = mutableListOf<Offset>()
+                for (k in 0 until 4) {
+                    val cxk = x0 + rr + k * 2f * rr
+                    for (i in 0..12) {
+                        val th = pi * (1f - i / 12f)
+                        pts.add(pt(cxk + rr * cos(th), -rr * sin(th)))
+                    }
+                }
+                addL(pts)
+            }
+            ShapeKind.DIODE, ShapeKind.LED -> {
+                leads(x0, x1)
+                val hgt = bl * 0.28f
+                addL(listOf(pt(x0, -hgt), pt(x1, 0f), pt(x0, hgt), pt(x0, -hgt)))
+                add(pt(x1, -hgt), pt(x1, hgt))
+                if (kind == ShapeKind.LED) {
+                    for (d in 0..1) {
+                        val sx = x0 + bl * (0.35f + 0.25f * d)
+                        val st = pt(sx, -hgt * 1.3f)
+                        val en = pt(sx + bl * 0.25f, -hgt * 1.3f - bl * 0.3f)
+                        add(st, en)
+                        addL(headPts(en, (en - st) / (en - st).getDistance(), 7f))
+                    }
+                }
+            }
+            ShapeKind.BATTERY -> {
+                val g = maxOf(6f, bl * 0.12f)
+                val xs = listOf(-1.5f, -0.5f, 0.5f, 1.5f).map { m + it * g }
+                leads(xs[0], xs[3])
+                val lg = bl * 0.4f
+                val sh = bl * 0.22f
+                add(pt(xs[0], -lg), pt(xs[0], lg))
+                add(pt(xs[1], -sh), pt(xs[1], sh))
+                add(pt(xs[2], -lg), pt(xs[2], lg))
+                add(pt(xs[3], -sh), pt(xs[3], sh))
+            }
+            ShapeKind.ACSOURCE -> {
+                val rc = bl * 0.45f
+                leads(m - rc, m + rc)
+                addL(circlePts(pt(m, 0f), rc, rc, 40))
+                addL((0..24).map { i ->
+                    val t = i / 24f
+                    pt(m - rc * 0.7f + rc * 1.4f * t, -rc * 0.4f * sin(2f * pi * t))
+                })
+            }
+            ShapeKind.SWITCH -> {
+                leads(x0, x1)
+                addL(circlePts(pt(x0, 0f), 3f, 3f, 10))
+                addL(circlePts(pt(x1, 0f), 3f, 3f, 10))
+                add(pt(x0, 0f), pt(x1 - bl * 0.1f, -bl * 0.45f))
+            }
+            ShapeKind.LAMP -> {
+                val rc = bl * 0.45f
+                leads(m - rc, m + rc)
+                addL(circlePts(pt(m, 0f), rc, rc, 40))
+                val d = rc * 0.7071f
+                add(pt(m - d, -d), pt(m + d, d))
+                add(pt(m - d, d), pt(m + d, -d))
+            }
+            ShapeKind.GROUND -> {
+                val sl = minOf(L * 0.5f, 50f)
+                val xs0 = L - sl
+                add(a, pt(xs0, 0f))
+                add(pt(xs0, -sl * 0.5f), pt(xs0, sl * 0.5f))
+                add(pt(xs0 + sl * 0.4f, -sl * 0.32f), pt(xs0 + sl * 0.4f, sl * 0.32f))
+                add(pt(xs0 + sl * 0.8f, -sl * 0.14f), pt(xs0 + sl * 0.8f, sl * 0.14f))
+            }
+            ShapeKind.VOLTMETER, ShapeKind.AMMETER -> {
+                val rc = bl * 0.5f
+                leads(m - rc, m + rc)
+                addL(circlePts(pt(m, 0f), rc, rc, 40))
+                glyph(if (kind == ShapeKind.VOLTMETER) 'V' else 'A', pt(m, 0f), rc * 0.45f).forEach { addL(it) }
+            }
+            else -> {}
+        }
+        return out
+    }
+
+    // forme definite dal rettangolo trascinato
+    val l = minOf(a.x, b.x)
+    val r = maxOf(a.x, b.x)
+    val t = minOf(a.y, b.y)
+    val bt = maxOf(a.y, b.y)
+    val w = r - l
+    val h = bt - t
+    val cx = (l + r) / 2f
+    val cy = (t + bt) / 2f
+    if (kind == ShapeKind.NUMLINE) { if (w < 20f) return out } else if (w < 8f || h < 8f) return out
+
+    val hs = (minOf(w, h) * 0.05f).coerceIn(10f, 22f)
+    fun xAxis(x0: Float, x1: Float, y: Float) {
+        add(Offset(x0, y), Offset(x1, y))
+        addL(headPts(Offset(x1, y), Offset(1f, 0f), hs))
+        glyph('x', Offset(x1 - hs, y + hs * 2.2f), hs * 0.5f).forEach { addL(it) }
+    }
+    fun yAxis(y0: Float, y1: Float, x: Float) {
+        add(Offset(x, y0), Offset(x, y1))
+        addL(headPts(Offset(x, y1), Offset(0f, -1f), hs))
+        glyph('y', Offset(x + hs * 2.2f, y1 + hs), hs * 0.5f).forEach { addL(it) }
+    }
+
+    when (kind) {
+        ShapeKind.RECT -> addL(listOf(Offset(l, t), Offset(r, t), Offset(r, bt), Offset(l, bt), Offset(l, t)))
+        ShapeKind.ELLIPSE -> addL(circlePts(Offset(cx, cy), w / 2f, h / 2f, 64))
+        ShapeKind.TRIANGLE -> addL(listOf(Offset(cx, t), Offset(r, bt), Offset(l, bt), Offset(cx, t)))
+        ShapeKind.RIGHT_TRI -> addL(listOf(Offset(l, t), Offset(l, bt), Offset(r, bt), Offset(l, t)))
+        ShapeKind.RHOMBUS -> addL(listOf(Offset(cx, t), Offset(r, cy), Offset(cx, bt), Offset(l, cy), Offset(cx, t)))
+        ShapeKind.HEX -> addL((0..6).map {
+            val th = it * pi / 3f
+            Offset(cx + w / 2f * cos(th), cy + h / 2f * sin(th))
+        })
+        ShapeKind.STAR -> addL((0..10).map {
+            val rad = if (it % 2 == 0) 1f else 0.4f
+            val th = -pi / 2f + it * pi / 5f
+            Offset(cx + w / 2f * rad * cos(th), cy + h / 2f * rad * sin(th))
+        })
+        ShapeKind.AXES -> { xAxis(l, r, cy); yAxis(bt, t, cx) }
+        ShapeKind.AXES_Q1 -> { xAxis(l, r, bt); yAxis(bt, t, l) }
+        ShapeKind.AXES_TICKS -> {
+            xAxis(l, r, cy); yAxis(bt, t, cx)
+            var x = cx + 40f
+            while (x < r - hs * 1.5f) { add(Offset(x, cy - 7f), Offset(x, cy + 7f)); x += 40f }
+            x = cx - 40f
+            while (x > l + 4f) { add(Offset(x, cy - 7f), Offset(x, cy + 7f)); x -= 40f }
+            var y = cy + 40f
+            while (y < bt - 4f) { add(Offset(cx - 7f, y), Offset(cx + 7f, y)); y += 40f }
+            y = cy - 40f
+            while (y > t + hs * 1.5f) { add(Offset(cx - 7f, y), Offset(cx + 7f, y)); y -= 40f }
+        }
+        ShapeKind.AXES_GRID -> {
+            var x = cx
+            while (x <= r) { light(listOf(Offset(x, t), Offset(x, bt))); x += 40f }
+            x = cx - 40f
+            while (x >= l) { light(listOf(Offset(x, t), Offset(x, bt))); x -= 40f }
+            var y = cy
+            while (y <= bt) { light(listOf(Offset(l, y), Offset(r, y))); y += 40f }
+            y = cy - 40f
+            while (y >= t) { light(listOf(Offset(l, y), Offset(r, y))); y -= 40f }
+            xAxis(l, r, cy); yAxis(bt, t, cx)
+        }
+        ShapeKind.NUMLINE -> {
+            add(Offset(l, cy), Offset(r, cy))
+            addL(headPts(Offset(r, cy), Offset(1f, 0f), 12f))
+            addL(headPts(Offset(l, cy), Offset(-1f, 0f), 12f))
+            add(Offset(cx, cy - 12f), Offset(cx, cy + 12f))
+            var x = cx + 40f
+            while (x < r - 14f) { add(Offset(x, cy - 8f), Offset(x, cy + 8f)); x += 40f }
+            x = cx - 40f
+            while (x > l + 14f) { add(Offset(x, cy - 8f), Offset(x, cy + 8f)); x -= 40f }
+        }
+        ShapeKind.OPAMP -> {
+            val lead = w * 0.2f
+            val tl = l + lead
+            val tr = r - lead
+            addL(listOf(Offset(tl, t), Offset(tr, cy), Offset(tl, bt), Offset(tl, t)))
+            val y1 = t + h * 0.28f
+            val y2 = bt - h * 0.28f
+            add(Offset(l, y1), Offset(tl, y1))
+            add(Offset(l, y2), Offset(tl, y2))
+            add(Offset(tr, cy), Offset(r, cy))
+            val sg = minOf(w, h) * 0.07f
+            val sx = tl + w * 0.04f
+            add(Offset(sx, y1), Offset(sx + sg * 2f, y1))
+            add(Offset(sx, y2), Offset(sx + sg * 2f, y2))
+            add(Offset(sx + sg, y2 - sg), Offset(sx + sg, y2 + sg))
+        }
+        ShapeKind.TRANSISTOR -> {
+            val bx = l + w * 0.4f
+            val ex = l + w * 0.8f
+            add(Offset(l, cy), Offset(bx, cy))
+            add(Offset(bx, cy - h * 0.3f), Offset(bx, cy + h * 0.3f))
+            addL(listOf(Offset(bx, cy - h * 0.18f), Offset(ex, t + h * 0.2f), Offset(ex, t)))
+            val es = Offset(bx, cy + h * 0.18f)
+            val ee = Offset(ex, bt - h * 0.2f)
+            addL(listOf(es, ee, Offset(ex, bt)))
+            val dir = (ee - es) / (ee - es).getDistance()
+            addL(headPts(es + (ee - es) * 0.75f, dir, 10f))
+        }
+        else -> {}
+    }
+    return out
+}
+
+@Composable
+fun ShapePickerDialog(onPick: (ShapeKind) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Forme", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ShapeKind.values().groupBy { it.group }.forEach { (g, items) ->
+                    Text(g, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    items.chunked(2).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { sk -> Pill(sk.label, false, 12) { onPick(sk) } }
+                        }
+                    }
+                }
+                Text(
+                    "Trascina sulla pagina per disegnare la forma. Un tocco la inserisce a dimensione standard.",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = { TextButton(onDismiss) { Text("Chiudi") } }
+    )
 }
