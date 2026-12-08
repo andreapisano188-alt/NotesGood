@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -21,11 +22,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -37,6 +40,7 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
@@ -125,49 +129,114 @@ class Store(private val file: File) {
 val COVERS = listOf(0xFF1E88E5.toInt(), 0xFFE53935.toInt(), 0xFF43A047.toInt(), 0xFF8E24AA.toInt(), 0xFFFB8C00.toInt(), 0xFF37474F.toInt())
 val INKS = listOf(Color.Black, Color(0xFF1E88E5), Color(0xFFE53935), Color(0xFF43A047), Color(0xFFFB8C00), Color(0xFF8E24AA))
 
+// ---------- Tema ----------
+@Composable
+fun NotesTheme(content: @Composable () -> Unit) {
+    val scheme = if (isSystemInDarkTheme()) darkColorScheme(
+        primary = Color(0xFFB8BEFF), onPrimary = Color(0xFF1B1F6B),
+        primaryContainer = Color(0xFF343C9B), onPrimaryContainer = Color(0xFFE0E0FF),
+        background = Color(0xFF111217), onBackground = Color(0xFFE4E4EA),
+        surface = Color(0xFF1B1C22), onSurface = Color(0xFFE4E4EA),
+        surfaceVariant = Color(0xFF2A2C36), onSurfaceVariant = Color(0xFFC6C6D0)
+    ) else lightColorScheme(
+        primary = Color(0xFF4F5BD5), onPrimary = Color.White,
+        primaryContainer = Color(0xFFE1E3FF), onPrimaryContainer = Color(0xFF0B1068),
+        background = Color(0xFFF4F5FA), onBackground = Color(0xFF1B1B21),
+        surface = Color.White, onSurface = Color(0xFF1B1B21),
+        surfaceVariant = Color(0xFFE9EAF2), onSurfaceVariant = Color(0xFF45464F)
+    )
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+fun Color.darken(f: Float) = Color(red * f, green * f, blue * f, alpha)
+
 // ---------- Activity ----------
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val store = Store(File(filesDir, "notebooks.json"))
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { App(store) } } }
+        setContent {
+            NotesTheme {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App(store) }
+            }
+        }
     }
 }
 
 @Composable
 fun App(store: Store) {
-    var openId by remember { mutableStateOf<String?>(null) }
+    var openId by rememberSaveable { mutableStateOf<String?>(null) }
     val nb = store.notebooks.firstOrNull { it.id == openId }
     BackHandler(enabled = nb != null) { openId = null }
     if (nb == null) Home(store) { openId = it } else Editor(store, nb) { openId = null }
+}
+
+// ---------- Componenti ----------
+@Composable
+fun Pill(label: String, selected: Boolean, hPad: Int = 16, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .background(if (selected) cs.primaryContainer else cs.surfaceVariant)
+            .clickable(onClick = onClick)
+            .padding(horizontal = hPad.dp, vertical = 10.dp)
+    ) {
+        Text(
+            label, fontSize = 14.sp,
+            color = if (selected) cs.onPrimaryContainer else cs.onSurfaceVariant,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+        )
+    }
+}
+
+@Composable
+fun ColorDot(c: Color, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(30.dp).clip(CircleShape).background(c)
+            .border(
+                if (selected) 3.dp else 1.dp,
+                if (selected) MaterialTheme.colorScheme.primary else Color.LightGray, CircleShape
+            )
+            .clickable(onClick = onClick)
+    )
 }
 
 // ---------- Home ----------
 @Composable
 fun Home(store: Store, onOpen: (String) -> Unit) {
     var dialog by remember { mutableStateOf(false) }
-    Scaffold(floatingActionButton = {
-        FloatingActionButton(onClick = { dialog = true }) { Icon(Icons.Default.Add, "Nuovo quaderno") }
-    }) { pad ->
-        Column(Modifier.padding(pad).padding(16.dp)) {
-            Text("I miei quaderni", fontSize = 28.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(12.dp))
+    var toDelete by remember { mutableStateOf<Notebook?>(null) }
+    val cs = MaterialTheme.colorScheme
+    Scaffold(
+        containerColor = Color.Transparent,
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { dialog = true },
+                shape = RoundedCornerShape(20.dp),
+                containerColor = cs.primary, contentColor = cs.onPrimary,
+                icon = { Icon(Icons.Default.Add, null) },
+                text = { Text("Nuovo", fontWeight = FontWeight.SemiBold) }
+            )
+        }
+    ) { pad ->
+        Column(Modifier.padding(pad).padding(horizontal = 20.dp)) {
+            Spacer(Modifier.height(24.dp))
+            Text("notesgood", fontSize = 34.sp, fontWeight = FontWeight.Bold)
+            val n = store.notebooks.size
+            Text(
+                if (n == 0) "Crea il tuo primo quaderno" else if (n == 1) "1 quaderno" else "$n quaderni",
+                color = cs.onSurfaceVariant
+            )
+            Spacer(Modifier.height(20.dp))
             LazyVerticalGrid(
-                GridCells.Adaptive(160.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                GridCells.Adaptive(170.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                contentPadding = PaddingValues(bottom = 96.dp)
             ) {
                 items(store.notebooks.toList(), key = { it.id }) { nb ->
-                    Column {
-                        Box(
-                            Modifier.fillMaxWidth().aspectRatio(0.75f).clip(RoundedCornerShape(10.dp))
-                                .background(Color(nb.cover)).clickable { onOpen(nb.id) },
-                            contentAlignment = Alignment.BottomStart
-                        ) {
-                            Text(nb.title, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.padding(12.dp))
-                        }
-                        TextButton({ store.notebooks.remove(nb); store.save() }) { Text("Elimina") }
-                    }
+                    NotebookCard(nb, onClick = { onOpen(nb.id) }, onLongClick = { toDelete = nb })
                 }
             }
         }
@@ -178,6 +247,46 @@ fun Home(store: Store, onOpen: (String) -> Unit) {
             store.notebooks.add(Notebook(UUID.randomUUID().toString(), t, c, p, mutableStateListOf(PageData())))
             store.save(); dialog = false
         })
+    toDelete?.let { nb ->
+        AlertDialog(
+            onDismissRequest = { toDelete = null },
+            title = { Text("Eliminare il quaderno?") },
+            text = { Text("\"${nb.title}\" verrà eliminato per sempre.") },
+            confirmButton = { TextButton({ store.notebooks.remove(nb); store.save(); toDelete = null }) { Text("Elimina") } },
+            dismissButton = { TextButton({ toDelete = null }) { Text("Annulla") } }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun NotebookCard(nb: Notebook, onClick: () -> Unit, onLongClick: () -> Unit) {
+    val base = Color(nb.cover)
+    Surface(
+        shape = RoundedCornerShape(20.dp), shadowElevation = 6.dp,
+        modifier = Modifier.fillMaxWidth().aspectRatio(0.78f)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Box(Modifier.background(Brush.linearGradient(listOf(base, base.darken(0.6f))))) {
+            Box(
+                Modifier.fillMaxHeight().width(14.dp).align(Alignment.CenterStart)
+                    .background(Color.Black.copy(alpha = 0.15f))
+            )
+            Column(
+                Modifier.fillMaxSize().padding(start = 30.dp, end = 16.dp, top = 16.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    if (nb.pages.size == 1) "1 pagina" else "${nb.pages.size} pagine",
+                    color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp
+                )
+                Text(
+                    nb.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -187,31 +296,24 @@ fun NewNotebookDialog(onDismiss: () -> Unit, onCreate: (String, Int, Paper) -> U
     var paper by remember { mutableStateOf(Paper.LINES) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Nuovo quaderno") },
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Nuovo quaderno", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(title, { title = it }, label = { Text("Titolo") }, singleLine = true)
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                OutlinedTextField(
+                    title, { title = it }, label = { Text("Titolo") }, singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     COVERS.forEach { c -> ColorDot(Color(c), cover == c) { cover = c } }
                 }
-                Paper.values().forEach { p ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(paper == p, { paper = p }); Text(p.label)
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Paper.values().forEach { p -> Pill(p.label, paper == p, 12) { paper = p } }
                 }
             }
         },
         confirmButton = { TextButton({ onCreate(title.ifBlank { "Quaderno" }, cover, paper) }) { Text("Crea") } },
         dismissButton = { TextButton(onDismiss) { Text("Annulla") } }
-    )
-}
-
-@Composable
-fun ColorDot(c: Color, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.size(34.dp).clip(CircleShape).background(c)
-            .border(if (selected) 3.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else Color.LightGray, CircleShape)
-            .clickable(onClick = onClick)
     )
 }
 
@@ -223,44 +325,63 @@ fun Editor(store: Store, nb: Notebook, onBack: () -> Unit) {
     var width by remember { mutableStateOf(4f) }
     var finger by remember { mutableStateOf(false) }
     var last by remember { mutableStateOf(0) }
+    val cs = MaterialTheme.colorScheme
     val ctx = LocalContext.current
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         if (uri != null) ctx.contentResolver.openOutputStream(uri)?.use { exportPdf(nb, it) }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFFE0E0E0))) {
+    Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Row(
-            Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextButton(onBack) { Text("Indietro") }
-            Text(nb.title, Modifier.weight(1f), fontWeight = FontWeight.Bold)
-            TextButton({ nb.pages.getOrNull(last)?.undo(); store.save() }) { Text("Annulla") }
-            TextButton({ nb.pages.add(PageData()); store.save() }) { Text("+ Pagina") }
-            TextButton({ exporter.launch("${nb.title}.pdf") }) { Text("PDF") }
-        }
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            nb.pages.forEachIndexed { i, pg ->
-                PageView(nb.paper, pg, tool, ink, width, finger,
-                    onEdit = { last = i }, save = { store.save() })
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth().background(Color.White).horizontalScroll(rememberScrollState()).padding(8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf(Tool.PEN to "Penna", Tool.HIGHLIGHTER to "Evidenz.", Tool.ERASER to "Gomma").forEach { (t, l) ->
-                if (tool == t) Button({ tool = t }) { Text(l) } else OutlinedButton({ tool = t }) { Text(l) }
+            Pill("‹ Indietro", false, onClick = onBack)
+            Text(
+                nb.title, Modifier.weight(1f).padding(horizontal = 6.dp),
+                fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            Pill("↶", false, 14) { nb.pages.getOrNull(last)?.undo(); store.save() }
+            Pill("+ Pag.", false, 14) { nb.pages.add(PageData()); store.save() }
+            Pill("PDF", true, 14) { exporter.launch("${nb.title}.pdf") }
+        }
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            nb.pages.forEachIndexed { i, pg ->
+                Surface(
+                    modifier = Modifier.widthIn(max = 900.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp), shadowElevation = 4.dp, color = Color.White
+                ) {
+                    PageView(nb.paper, pg, tool, ink, width, finger,
+                        onEdit = { last = i }, save = { store.save() })
+                }
+                Text("${i + 1} / ${nb.pages.size}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
             }
-            INKS.forEach { c -> ColorDot(c, ink == c) { ink = c; if (tool == Tool.ERASER) tool = Tool.PEN } }
-            Slider(width, { width = it }, valueRange = 1f..20f, modifier = Modifier.width(140.dp))
-            Text("Dito")
-            Switch(finger, { finger = it })
+        }
+        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+            Surface(
+                modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
+                shape = RoundedCornerShape(32.dp), shadowElevation = 10.dp, tonalElevation = 2.dp
+            ) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(Tool.PEN to "Penna", Tool.HIGHLIGHTER to "Evid.", Tool.ERASER to "Gomma").forEach { (t, l) ->
+                        Pill(l, tool == t) { tool = t }
+                    }
+                    INKS.forEach { c -> ColorDot(c, ink == c) { ink = c; if (tool == Tool.ERASER) tool = Tool.PEN } }
+                    Slider(width, { width = it }, valueRange = 1f..20f, modifier = Modifier.width(130.dp))
+                    Text("Dito", fontSize = 14.sp, color = cs.onSurfaceVariant)
+                    Switch(finger, { finger = it })
+                }
+            }
         }
     }
 }
